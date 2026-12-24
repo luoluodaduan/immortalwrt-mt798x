@@ -27,7 +27,7 @@ dnsmasq_ignore_opt() {
 	local opt="$1"
 
 	if [ -z "$dnsmasq_features" ]; then
-		dnsmasq_features="$(dnsmasq --version | grep -m1 'Compile time options:' | cut -d: -f2)"
+		dnsmasq_features="$(dnsmasq --version | grep -m1 'Compile time options:' | cut -d: -f2) "
 		[ "${dnsmasq_features#* DHCP }" = "$dnsmasq_features" ] || dnsmasq_has_dhcp=1
 		[ "${dnsmasq_features#* DHCPv6 }" = "$dnsmasq_features" ] || dnsmasq_has_dhcp6=1
 		[ "${dnsmasq_features#* DNSSEC }" = "$dnsmasq_features" ] || dnsmasq_has_dnssec=1
@@ -82,10 +82,8 @@ hex_to_hostid() {
 
 	# convert into host id
 	export "$var=$(
-		printf "%0x:%0x" \
-			$(((0x$hex >> 16) % 65536)) \
-			$((0x$hex % 65536))
-	)"
+		printf "%x:%x" $(((0x$hex >> 16) % 65536)) $((0x$hex % 65536))
+	)" || return 1
 
 	return 0
 }
@@ -360,7 +358,7 @@ dhcp_host_add() {
 
 	config_get_bool dns "$cfg" dns 0
 	[ "$dns" = "1" ] && [ -n "$ip" ] && [ -n "$name" ] && {
-		echo "$ip $name${DOMAIN:+.$DOMAIN}" >>"$HOSTFILE_TMP"
+		echo "$ip $name${DOMAIN:+.$DOMAIN $name}" >>"$HOSTFILE_TMP"
 	}
 
 	config_get mac "$cfg" mac
@@ -1204,12 +1202,7 @@ dnsmasq_start() {
 
 	procd_close_instance
 
-	config_get_bool dns_redirect "$cfg" dns_redirect 0
-	config_get dns_port "$cfg" port 53
-	if [ "$dns_redirect" = 1 ]; then
-		iptables -t nat -A PREROUTING -m comment --comment "DNSMASQ" -p udp --dport 53 -j REDIRECT --to-ports $dns_port
-		[ -n "$(command -v ip6tables)" ] && ip6tables -t nat -A PREROUTING -m comment --comment "DNSMASQ" -p udp --dport 53 -j REDIRECT --to-ports $dns_port
-	fi
+	iptables_add "$cfg"
 }
 
 dnsmasq_stop() {
@@ -1226,10 +1219,59 @@ dnsmasq_stop() {
 	rm -f ${BASEDHCPSTAMPFILE}.${cfg}.*.dhcp
 }
 
+_ipt6_nat_ready() {
+	ip6tables -t nat -S PREROUTING >/dev/null 2>&1
+}
+
+_ipt_del_by_comment_rev() {
+	local family="$1" comment="$2"
+	local cmd="iptables" line
+	[ "$family" = "6" ] && cmd="ip6tables"
+
+	$cmd -t nat -S PREROUTING >/dev/null 2>&1 || return 0
+
+	$cmd -t nat -L PREROUTING --line-numbers -n 2>/dev/null | awk -v c="/* ${comment} */" '$0 ~ c {print $1}' | sort -rn |
+		while read -r line; do
+			[ -n "$line" ] && $cmd -t nat -D PREROUTING "$line" 2>/dev/null || true
+		done
+}
+
+iptables_clear_cfg() {
+	local cfg="$1"
+
+	_ipt_del_by_comment_rev 4 "DNSMASQ_${cfg}"
+	_ipt_del_by_comment_rev 4 "DNSMASQ"
+
+	if _ipt6_nat_ready; then
+		_ipt_del_by_comment_rev 6 "DNSMASQ_${cfg}"
+		_ipt_del_by_comment_rev 6 "DNSMASQ"
+	fi
+}
+
 iptables_clear() {
+	config_load dhcp
+	config_foreach iptables_clear_cfg dnsmasq
+}
+
+iptables_add() {
+	local cfg="$1"
+	local dns_redirect dns_port proto
+
+	config_get_bool dns_redirect "$cfg" dns_redirect 0
 	config_get dns_port "$cfg" port 53
-	iptables -t nat -D PREROUTING -m comment --comment "DNSMASQ" -p udp --dport 53 -j REDIRECT --to-ports $dns_port 2>"/dev/null"
-	[ -n "$(command -v ip6tables)" ] && ip6tables -t nat -D PREROUTING -m comment --comment "DNSMASQ" -p udp --dport 53 -j REDIRECT --to-ports $dns_port 2>"/dev/null"
+
+	iptables_clear_cfg "$cfg"
+	[ "$dns_redirect" -eq 1 ] || return 0
+
+	for proto in udp tcp; do
+		iptables -t nat -C PREROUTING -m comment --comment "DNSMASQ_${cfg}" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null ||
+			iptables -t nat -A PREROUTING -m comment --comment "DNSMASQ_${cfg}" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port"
+
+		if _ipt6_nat_ready; then
+			ip6tables -t nat -C PREROUTING -m comment --comment "DNSMASQ_${cfg}" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null ||
+				ip6tables -t nat -A PREROUTING -m comment --comment "DNSMASQ_${cfg}" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port"
+		fi
+	done
 }
 
 add_interface_trigger() {
@@ -1288,10 +1330,10 @@ start_service() {
 	}
 
 	config_load dhcp
-
 	if [ -z "$DEFAULT_INSTANCE" ]; then
 		DEFAULT_INSTANCE="$first_instance" # No unnamed config section was found.
 	fi
+
 	if [ -n "$instance" ]; then
 		[ "$instance_found" -eq 1 ] || return
 		dnsmasq_start "$instance"
@@ -1301,7 +1343,15 @@ start_service() {
 }
 
 reload_service() {
-	iptables_clear
+	local instance="$1"
+
+	config_load dhcp
+	if [ -n "$instance" ]; then
+		iptables_clear_cfg "$instance"
+	else
+		iptables_clear
+	fi
+
 	rc_procd start_service "$@"
 	procd_send_signal dnsmasq "$@"
 }
